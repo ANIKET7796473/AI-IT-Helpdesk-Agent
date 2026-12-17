@@ -1,4 +1,3 @@
-from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph import MessagesState
 from pydantic import BaseModel,Field
@@ -6,7 +5,6 @@ from typing import Literal
 from langchain_ollama import ChatOllama
 from typing import Annotated
 import operator
-from langchain_core.messages import HumanMessage, AIMessage
 llm = ChatOllama(
     model="qwen3:4b",
     temperature=0.2,
@@ -21,14 +19,19 @@ class ComplaintClassification(BaseModel):
         "software",
         "general"
     ]
-    confidence:float=Field(
-        ge=0,
-        le=1
-    )
     reason:str
+class HelpdeskSolution(BaseModel):
+    possible_reason: str
+    troubleshooting_steps: list[str] = Field(min_length=3, max_length=3)
+    contact_it_support: str
 
-structured_llm=llm.with_structured_output(
+structured_llm = llm.with_structured_output(
     ComplaintClassification,
+    method="json_schema"
+)
+
+solution_llm = llm.with_structured_output(
+    HelpdeskSolution,
     method="json_schema"
 )
 # 2. Define agent state
@@ -36,8 +39,8 @@ class AgentState(MessagesState):
     complaint: str
     category: str
     response: str
-    confidence:float
     reason:str
+    rule_category: str
     logs:Annotated[list[str],operator.add]
 
 
@@ -62,67 +65,80 @@ def classify_issue(state: AgentState):
     - Python, application, software error = software
     - Other problems = general
 
-    Return exactly one category name.
+    
+    Return the category and a short reason.
     """
 
     result = structured_llm.invoke(prompt)
     print("category",result.category)
-    print("confidence",result.confidence)
     print("reason",result.reason)
     return{
         "category": result.category,
-        "confidence": result.confidence,
-        "reason":   result.reason
+        "reason":   result.reason,
+        "rule_category": rule_based_classifier(state["complaint"])
     }
+
 # 4. Router function
 def router(state: AgentState):
-    if state["confidence"]< 0.7:
+    if state["rule_category"]=="review":
         return "review"
-
+    if state["category"]!=state["rule_category"]:
+        return "review"
     return state["category"]
 
+def rule_based_classifier(complaint):
 
+    complaint = complaint.lower()
+
+    
+    if any(word in complaint for word in ["wifi", "wi-fi", "internet", "router", "network"]):
+        return "network"
+
+    elif any(word in complaint for word in ["laptop", "computer", "keyboard", "mouse"]):
+        return "system"
+
+    elif any(word in complaint for word in ["python", "software", "application", "app"]):
+        return "software"
+    
+
+    
+    else:
+        return "general"
 # 5. Common solution generator
 
 
 def generate_solution(state: AgentState, department: str):
 
     prompt = f"""
-    /no_think
-
     You are an IT Helpdesk Assistant.
 
-    Employee problem: {state['complaint']}
+    Complaint: {state['complaint']}
     Department: {department}
 
-    Give ONLY the final answer in this format:
+    Provide:
+    - One possible reason.
+    - Exactly 3 troubleshooting steps.
+    - One contact support instruction.
 
-    Possible reason:
-    Write one short sentence.
-
-    Troubleshooting steps:
-    1. First step.
-    2. Second step.
-    3. Third step.
-
-    Contact IT support:
-    Write one short sentence.
-
-    Rules:
-    - Use simple English.
-    - No introduction.
-    - No internal reasoning.
-    - Maximum 120 words.
+    Use simple English.
     """
 
-    result = llm.invoke(prompt)
+    result = solution_llm.invoke(prompt)
 
-    response = result.content.strip()
+    response = f"""
+Possible reason:
+{result.possible_reason}
 
-    if not response:
-        response = "Unable to generate a solution. Contact IT support."
+Troubleshooting steps:
+1. {result.troubleshooting_steps[0]}
+2. {result.troubleshooting_steps[1]}
+3. {result.troubleshooting_steps[2]}
 
-    return {"response": response}
+Contact IT support:
+{result.contact_it_support}
+"""
+
+    return {"response": response.strip()}
 def chatbot(state:AgentState):
     response=llm.invoke(state["messages"])
     return{
@@ -163,7 +179,6 @@ def general_node(state: AgentState):
     }
 
 def review_node(state: AgentState):
-    result= generate_solution(state, "General IT Support")
     return {
         "response": "Your complaint requires further review.",
         "logs": ["Complaint sent for review"]
@@ -214,9 +229,9 @@ result = app.invoke({
      "complaint": complaint,
      "category": "",
      "response": "",
-     "confidence": 0.0,
      "reason": "",
-     "logs":[]
+     "logs":[],
+     "rule_category": ""
  })
 
 
@@ -226,7 +241,6 @@ print("Complaint:", result["complaint"])
 print("Category:", result["category"])
 print("Solution:", result["response"])
 print("reason:", result["reason"])
-print("confidence:", result["confidence"])
 print("\n--- EXECUTION LOGS ---")
 for log in result["logs"]:
     print("-", log)
