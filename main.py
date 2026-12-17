@@ -5,6 +5,8 @@ from typing import Literal
 from langchain_ollama import ChatOllama
 from typing import Annotated
 import operator
+from langgraph.types import interrupt,Command
+from langgraph.checkpoint.memory import InMemorySaver
 llm = ChatOllama(
     model="qwen3:4b",
     temperature=0.2,
@@ -42,6 +44,8 @@ class AgentState(MessagesState):
     reason:str
     rule_category: str
     logs:Annotated[list[str],operator.add]
+    human_decision: str
+    approved_category: str
 
 
 # 3. Classification node
@@ -70,27 +74,34 @@ def classify_issue(state: AgentState):
     """
 
     result = structured_llm.invoke(prompt)
+    print("LLM category:", result.category)
+    #print("Rule category:", rule_based_classifier(state["complaint"]))
+    print("Rule category:", "system")
+    
     print("category",result.category)
     print("reason",result.reason)
     return{
         "category": result.category,
         "reason":   result.reason,
-        "rule_category": rule_based_classifier(state["complaint"])
+       # "rule_category": rule_based_classifier(state["complaint"])
+        "rule_category": "system"
     }
 
 # 4. Router function
 def router(state: AgentState):
-    if state["rule_category"]=="review":
-        return "review"
     if state["category"]!=state["rule_category"]:
         return "review"
     return state["category"]
 
+def human_router(state:AgentState):
+    if state["human_decision"]=="reject":
+        return "end"
+    if state["approved_category"] not in ["network","system","software","general"]:
+        return "end"
+    return state["approved_category"] 
 def rule_based_classifier(complaint):
 
     complaint = complaint.lower()
-
-    
     if any(word in complaint for word in ["wifi", "wi-fi", "internet", "router", "network"]):
         return "network"
 
@@ -179,11 +190,27 @@ def general_node(state: AgentState):
     }
 
 def review_node(state: AgentState):
-    return {
-        "response": "Your complaint requires further review.",
-        "logs": ["Complaint sent for review"]
-    }
+    human_response = interrupt({
+        "message": "Human review required",
+        "complaint":state["complaint"],
+        "llm_category":state["category"],
+        "rule_category":state["rule_category"],
+        "question": "Approve or correct the category?"
+    })
+    if human_response["decision"] == "reject":
+            return {
+                "human_decision": "reject",
+                "approved_category": "",
+                "response": "Complaint rejected. Please review the complaint again.",
+                "logs": ["Human rejected the classification"]
+            }
+    return{
+        "human_decision": human_response["decision"],
+        "approved_category": human_response["approved_category"],
+        "logs": ["Human review completed"]
 
+    }
+    
 # 7. Create graph
 graph = StateGraph(AgentState)
 
@@ -215,30 +242,57 @@ graph.add_edge("network", END)
 graph.add_edge("system", END)
 graph.add_edge("software", END)
 graph.add_edge("general", END)
-graph.add_edge("review", END)
+graph.add_conditional_edges(
+    "review",
+    human_router,
+    {
+        "network": "network",
+        "system": "system",
+        "software": "software",
+        "general": "general",
+        "end": END
+    }
+)
 
 
 # 9. Compile agent
-app = graph.compile()
-
+memory=InMemorySaver()
+app=graph.compile(checkpointer=memory)
 
 # 10. Take employee complaint
 complaint = input("Enter your IT problem: ")
-
+config = {
+    "configurable": {
+        "thread_id": "employee_001"
+    }
+}
 result = app.invoke({
      "complaint": complaint,
      "category": "",
      "response": "",
      "reason": "",
      "logs":[],
-     "rule_category": ""
- })
+     "rule_category": "",
+     "human_decision": "",
+     "approved_category": ""
+ },config=config)
 
+if app.get_state(config).next:
+    decision = input("Approve or reject? ").lower()
 
+    category = input("Enter approved category: ").lower() if decision == "approve" else ""
+
+    result = app.invoke(
+        Command(resume={
+            "decision": decision,
+            "approved_category": category
+        }),
+        config=config
+    )
  # 11. Display result
 print("\n--- IT HELPDESK REPORT ---")
 print("Complaint:", result["complaint"])
-print("Category:", result["category"])
+print("Category:", result["approved_category"] or result["category"])
 print("Solution:", result["response"])
 print("reason:", result["reason"])
 print("\n--- EXECUTION LOGS ---")
