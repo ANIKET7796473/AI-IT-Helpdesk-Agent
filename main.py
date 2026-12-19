@@ -7,6 +7,8 @@ from typing import Annotated
 import operator
 from langgraph.types import interrupt,Command
 from langgraph.checkpoint.memory import InMemorySaver
+from evaluation import evaluation_report
+import time
 llm = ChatOllama(
     model="qwen3:4b",
     temperature=0.2,
@@ -75,16 +77,16 @@ def classify_issue(state: AgentState):
 
     result = structured_llm.invoke(prompt)
     print("LLM category:", result.category)
-    #print("Rule category:", rule_based_classifier(state["complaint"]))
-    print("Rule category:", "system")
+    print("Rule category:", rule_based_classifier(state["complaint"]))
+    #print("Rule category:", "system")
     
     print("category",result.category)
     print("reason",result.reason)
     return{
         "category": result.category,
         "reason":   result.reason,
-       # "rule_category": rule_based_classifier(state["complaint"])
-        "rule_category": "system"
+        "rule_category": rule_based_classifier(state["complaint"])
+        #"rule_category": "system"
     }
 
 # 4. Router function
@@ -266,6 +268,7 @@ config = {
         "thread_id": "employee_001"
     }
 }
+start_time = time.perf_counter()
 result = app.invoke({
      "complaint": complaint,
      "category": "",
@@ -289,6 +292,14 @@ if app.get_state(config).next:
         }),
         config=config
     )
+end_time = time.perf_counter()
+
+response_time = end_time - start_time
+
+print(f"Response Time: {response_time:.2f} seconds")
+expected_category = input("Enter the correct expected category: ").lower()
+
+evaluation_report(result, expected_category, response_time)
  # 11. Display result
 print("\n--- IT HELPDESK REPORT ---")
 print("Complaint:", result["complaint"])
